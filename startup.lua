@@ -200,4 +200,4 @@ while true do
 end
 ]]
 
-shell.run("control.lua")
+shell.run("bg monitor left control")

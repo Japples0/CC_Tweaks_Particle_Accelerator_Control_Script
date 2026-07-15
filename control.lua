@@ -16,20 +16,20 @@
 --------------------------------------------------
 
 local recipes = {
-    {"minecraft:redstone", "minecraft:rotten_flesh", 500, "Enderic Compound"},
-    {"oritech:overcharged_crystal", "minecraft:netherite_ingot", 15000, "Nether Star"},
-    {"minecraft:reinforced_deepslate", "oritech:duratium_dust", 8000, "Heavy Core"},
-    {"oritech:adamant_dust", "minecraft:netherrack", 2500, "Netherite Scrap"},
-    {"oritech:coal_dust", "oritech:coal_dust", 2500, "Diamond"},
-    {"oritech:fluxite", "oritech:energite_dust", 5000, "Overcharged Crystal"},
-    {"oritech:fluxite", "oritech:uranium_dust", 2500, "Plutonium Dust"},
-    {"oritech:electrum_dust", "minecraft:redstone", 1000, "Fluxite"},
-    {"minecraft:feather", "minecraft:saddle", 10000, "Elytra"},
-    {"minecraft:ender_pearl", "minecraft:amethyst_shard", 1000, "Echo Shard"},
-    {"oritech:gold_dust", "oritech:gold_dust", 500, "Platinum Dust"},
-    {"minecraft:ender_pearl","minecraft:ender_pearl", 10000, "End Incursion"},
-    {"minecraft:fire_charge", "minecraft:fire_charge", 5000, "Nether Incursion"},
-    {"oritech:overcharged_crystal", "minecraft:end_portal", 15000, "BLACK HOLE"}
+    {"minecraft:redstone", "minecraft:rotten_flesh", 500, "Enderic Compound", false},
+    {"oritech:overcharged_crystal", "minecraft:netherite_ingot", 15000, "Nether Star", false},
+    {"minecraft:reinforced_deepslate", "oritech:duratium_dust", 8000, "Heavy Core", false},
+    {"oritech:adamant_dust", "minecraft:netherrack", 2500, "Netherite Scrap", false},
+    {"oritech:coal_dust", "oritech:coal_dust", 2500, "Diamond", false},
+    {"oritech:fluxite", "oritech:energite_dust", 5000, "Overcharged Crystal", false},
+    {"oritech:fluxite", "oritech:uranium_dust", 2500, "Plutonium Dust", false},
+    {"oritech:electrum_dust", "minecraft:redstone", 1000, "Fluxite", false},
+    {"minecraft:feather", "minecraft:saddle", 10000, "Elytra", false},
+    {"minecraft:ender_pearl", "minecraft:amethyst_shard", 1000, "Echo Shard", false},
+    {"oritech:gold_dust", "oritech:gold_dust", 500, "Platinum Dust", false},
+    {"minecraft:ender_pearl","minecraft:ender_pearl", 10000, "End Incursion", true},
+    {"minecraft:fire_charge", "minecraft:fire_charge", 5000, "Nether Incursion", true},
+    {"oritech:overcharged_crystal", "minecraft:end_portal", 15000, "BLACK HOLE", true}
 }
 
 --------------------------------------------------
@@ -55,6 +55,21 @@ local redstone_relay_side = "front"
 local direct_redstone_output_side = nil
 local injection_pulse_seconds = 0.50
 local manual_gui_enabled = true
+
+-- Recipes whose final field is true are treated as incursion risks. They never
+-- inject automatically: the controller cuts power, opens the drain, and sounds
+-- a countdown until either ingredient is removed.
+local incursion_countdown_seconds = 10
+local incursion_alarm_volume = 3
+
+-- Emergency STOP hopper. Wire this to a different relay side from the normal
+-- injector. Leave this disabled until the side is connected and tested.
+-- Set relay_name only when the STOP system uses a separate redstone relay.
+local incursion_failsafe_enabled = false
+local incursion_failsafe_relay_name = nil
+local incursion_failsafe_relay_side = nil
+local incursion_failsafe_pulse_seconds = 0.50
+local incursion_failsafe_speed_margin = 100
 
 -- Power control. The preferred setup is a Draconic Evolution flux gate connected
 -- directly to the ComputerCraft wired network. The script will set its FE/t flow
@@ -119,6 +134,7 @@ local block_reader_type = "block_reader"
 local inventory_type = "inventory"
 local redstone_relay_type = "redstone_relay"
 local energy_detector_type = "energy_detector"
+local speaker_type = "speaker"
 
 local function hasType(name, peripheral_type)
     local ok, result = pcall(peripheral.hasType, name, peripheral_type)
@@ -162,6 +178,17 @@ local function looksLikeFluxGate(name)
         or hasMethod(name, "setOverrideEnabled")
         or hasMethod(name, "setOverrideMode")
 end
+
+local speaker_name
+
+for _, name in ipairs(peripheral.getNames()) do
+    if peripheral.hasType(name,"speaker") then
+        speaker_name = name
+        break
+    end
+end
+
+local speaker = speaker_name and peripheral.wrap(speaker_name)
 
 local names = peripheral.getNames()
 local block_reader_names = {}
@@ -280,6 +307,24 @@ if redstone_relay_name then
     redstone_relay = wrap(redstone_relay_name)
 end
 
+local incursion_failsafe_relay_name_resolved = nil
+local incursion_failsafe_relay = nil
+if incursion_failsafe_enabled then
+    incursion_failsafe_relay_name_resolved = incursion_failsafe_relay_name or redstone_relay_name
+
+    if not incursion_failsafe_relay_name_resolved or not incursion_failsafe_relay_side then
+        print("Incursion STOP is enabled but relay name or side is missing.")
+        print("Set incursion_failsafe_relay_side before starting the controller.")
+        error()
+    end
+
+    incursion_failsafe_relay = wrap(incursion_failsafe_relay_name_resolved)
+    if not incursion_failsafe_relay then
+        print("Incursion STOP relay is not visible: " .. incursion_failsafe_relay_name_resolved)
+        error()
+    end
+end
+
 local flux_gate_name_resolved = flux_gate_name or flux_gate_candidate_names[1]
 local drain_flux_gate_name_resolved = drain_flux_gate_name
 
@@ -385,6 +430,18 @@ elseif injection_mode == "redstone" and not direct_redstone_output_side then
     error()
 end
 
+
+local incursion_alarm = {
+    active = false,
+    recipe_name = nil,
+    deadline = 0,
+    last_alarm_tick = -1,
+    drain_engaged = false,
+    failsafe_fired = false,
+    failsafe_error = nil,
+}
+
+
 --------------------------------------------------
 -- Terminal helpers
 --------------------------------------------------
@@ -394,6 +451,8 @@ local last_content_line = 0
 local setPower
 local setDrainGate
 local triggerCollision
+local getIncursionSecondsRemaining
+local findPresentIncursionRecipe
 
 local function clearScreen()
     term.setCursorPos(1, 1)
@@ -469,11 +528,37 @@ local function addButton(id, label, x, y, width, action)
 end
 
 local function getUiLineCount()
+    local lines = 3
+
     if manual_gui_enabled and manual_controls_visible then
-        return 4
+        lines = 4
     end
 
-    return 3
+    if incursion_alarm.active then
+        lines = lines + 1
+    end
+
+    return lines
+end
+
+local function setRelayOutput(relay, side, enabled)
+    if not relay or not side then
+        return false
+    end
+
+    local ok = false
+
+    if relay.setAnalogOutput then
+        local success = pcall(relay.setAnalogOutput, side, enabled and 15 or 0)
+        ok = ok or success
+    end
+
+    if relay.setOutput then
+        local success = pcall(relay.setOutput, side, enabled)
+        ok = ok or success
+    end
+
+    return ok
 end
 
 local function setInjectorRelayOutput(enabled)
@@ -483,17 +568,14 @@ local function setInjectorRelayOutput(enabled)
         return false
     end
 
-    local ok = false
-
-    if redstone_relay.setAnalogOutput then
-        local success = pcall(redstone_relay.setAnalogOutput, redstone_relay_side, enabled and 15 or 0)
-        ok = ok or success
+    local present_incursion = findPresentIncursionRecipe and findPresentIncursionRecipe()
+    if enabled and (incursion_alarm.active or present_incursion) then
+        manual_status = "INCURSION LOCK: injector disabled"
+        ui_dirty = true
+        return false
     end
 
-    if redstone_relay.setOutput then
-        local success = pcall(redstone_relay.setOutput, redstone_relay_side, enabled)
-        ok = ok or success
-    end
+    local ok = setRelayOutput(redstone_relay, redstone_relay_side, enabled)
 
     if not ok then
         manual_status = "Relay output failed"
@@ -507,8 +589,29 @@ local function setInjectorRelayOutput(enabled)
     return true
 end
 
+local function blockUnsafeControl()
+    if not incursion_alarm.active then
+        return false
+    end
+
+    manual_status = "INCURSION LOCK: remove an item"
+    ui_dirty = true
+    return true
+end
+
 local function drawButton(button)
     local active = false
+    local locked = incursion_alarm.active and (
+        button.id == "pulse"
+        or button.id == "relay_toggle"
+        or button.id == "drain_toggle"
+        or button.id == "p50"
+        or button.id == "p100"
+        or button.id == "auto"
+        or button.id == "down"
+        or button.id == "up"
+        or button.id == "full"
+    )
 
     if button.id == "auto" then
         active = auto_climb_enabled
@@ -527,7 +630,7 @@ local function drawButton(button)
         label = string.sub(label, 1, button.width)
     end
 
-    setColor(colors.white, active and colors.green or colors.gray)
+    setColor(colors.white, locked and colors.red or (active and colors.green or colors.gray))
     term.setCursorPos(button.x, button.y)
     term.write(string.rep(" ", button.width))
     term.setCursorPos(button.x + math.floor((button.width - #label) / 2), button.y)
@@ -541,6 +644,11 @@ local function drawUi()
     local display_output = last_power_output
     local ui_lines = getUiLineCount()
     local ui_top = height - ui_lines + 1
+    local incursion_seconds = 0
+
+    if incursion_alarm.active then
+        incursion_seconds = getIncursionSecondsRemaining()
+    end
 
     if power_control_mode == "flux_gate_peripheral" then
         display_output = math.floor(last_power_output / 1000) * 1000
@@ -559,6 +667,11 @@ local function drawUi()
         tostring(manual_relay_output_on),
         manual_status,
         power_control_mode,
+        tostring(incursion_alarm.active),
+        tostring(incursion_seconds),
+        tostring(incursion_alarm.recipe_name),
+        tostring(incursion_alarm.failsafe_fired),
+        tostring(incursion_alarm.failsafe_error),
     }, "|")
 
     if not ui_dirty and ui_snapshot == snapshot and #buttons > 0 then
@@ -570,7 +683,26 @@ local function drawUi()
     buttons = {}
 
     setColor(colors.white, colors.black)
-    term.setCursorPos(1, ui_top)
+    local controls_top = ui_top
+
+    if incursion_alarm.active then
+        setColor(colors.white, colors.red)
+        term.setCursorPos(1, controls_top)
+        term.clearLine()
+        if incursion_alarm.failsafe_fired then
+            term.write("!!! STOP PULSE FIRED !!!")
+        elseif incursion_alarm.failsafe_error then
+            term.write("!!! STOP OUTPUT FAILED !!!")
+        elseif incursion_seconds > 0 then
+            term.write("!!! INCURSION LOCK: " .. tostring(incursion_seconds) .. "s !!!")
+        else
+            term.write("!!! REMOVE ITEM - LOCKED !!!")
+        end
+        resetColor()
+        controls_top = controls_top + 1
+    end
+
+    term.setCursorPos(1, controls_top)
     term.clearLine()
     term.write("Power: " .. display_percent .. "%")
 
@@ -584,7 +716,7 @@ local function drawUi()
         term.write("  Drain: " .. (drain_gate_open and "OPEN" or "off"))
     end
 
-    term.setCursorPos(1, ui_top + 1)
+    term.setCursorPos(1, controls_top + 1)
     term.clearLine()
 
     if manual_gui_enabled and manual_controls_visible then
@@ -602,11 +734,14 @@ local function drawUi()
     end
 
     if manual_gui_enabled and manual_controls_visible then
-        term.setCursorPos(1, ui_top + 2)
+        term.setCursorPos(1, controls_top + 2)
         term.clearLine()
 
         local x = 1
-        addButton("pulse", "PULSE", x, ui_top + 2, 7, function()
+        addButton("pulse", "PULSE", x, controls_top + 2, 7, function()
+            if blockUnsafeControl() then
+                return
+            end
             local ok, detail = triggerCollision()
             manual_status = "Pulse: " .. tostring(detail)
             if not ok then
@@ -616,19 +751,25 @@ local function drawUi()
         end)
         x = x + 8
 
-        addButton("relay_toggle", manual_relay_output_on and "RLY OFF" or "RLY ON", x, ui_top + 2, 8, function()
+        addButton("relay_toggle", manual_relay_output_on and "RLY OFF" or "RLY ON", x, controls_top + 2, 8, function()
+            if not manual_relay_output_on and blockUnsafeControl() then
+                return
+            end
             setInjectorRelayOutput(not manual_relay_output_on)
         end)
         x = x + 9
 
-        addButton("drain_toggle", drain_gate_open and "DRN OFF" or "DRN ON", x, ui_top + 2, 8, function()
+        addButton("drain_toggle", drain_gate_open and "DRN OFF" or "DRN ON", x, controls_top + 2, 8, function()
+            if blockUnsafeControl() then
+                return
+            end
             setDrainGate(not drain_gate_open)
             manual_status = "Drain " .. (drain_gate_open and "open" or "off")
             ui_dirty = true
         end)
         x = x + 9
 
-        addButton("p0", "P0", x, ui_top + 2, 4, function()
+        addButton("p0", "P0", x, controls_top + 2, 4, function()
             auto_climb_enabled = false
             manual_power = 0
             setPower(0)
@@ -637,7 +778,10 @@ local function drawUi()
         end)
         x = x + 5
 
-        addButton("p50", "P50", x, ui_top + 2, 5, function()
+        addButton("p50", "P50", x, controls_top + 2, 5, function()
+            if blockUnsafeControl() then
+                return
+            end
             setDrainGate(false)
             auto_climb_enabled = false
             manual_power = 0.5
@@ -647,7 +791,10 @@ local function drawUi()
         end)
         x = x + 6
 
-        addButton("p100", "P100", x, ui_top + 2, 6, function()
+        addButton("p100", "P100", x, controls_top + 2, 6, function()
+            if blockUnsafeControl() then
+                return
+            end
             setDrainGate(false)
             auto_climb_enabled = false
             manual_power = 1
@@ -661,6 +808,9 @@ local function drawUi()
 
         x = 1
         addButton("auto", auto_climb_enabled and "AUTO" or "MAN", x, height, 6, function()
+            if blockUnsafeControl() then
+                return
+            end
             setDrainGate(false)
             auto_climb_enabled = not auto_climb_enabled
             if not auto_climb_enabled then
@@ -671,6 +821,9 @@ local function drawUi()
         x = x + 7
 
         addButton("down", "-PWR", x, height, 6, function()
+            if blockUnsafeControl() then
+                return
+            end
             setDrainGate(false)
             manual_power = clamp(manual_power - power_step, 0, 1)
             auto_climb_enabled = false
@@ -681,6 +834,9 @@ local function drawUi()
         x = x + 7
 
         addButton("up", "+PWR", x, height, 6, function()
+            if blockUnsafeControl() then
+                return
+            end
             setDrainGate(false)
             manual_power = clamp(manual_power + power_step, 0, 1)
             auto_climb_enabled = false
@@ -700,6 +856,9 @@ local function drawUi()
 
         local x = 1
         addButton("auto", auto_climb_enabled and "AUTO" or "MAN", x, height, 6, function()
+            if blockUnsafeControl() then
+                return
+            end
             setDrainGate(false)
             auto_climb_enabled = not auto_climb_enabled
             if not auto_climb_enabled then
@@ -710,6 +869,9 @@ local function drawUi()
         x = x + 7
 
         addButton("down", "-PWR", x, height, 6, function()
+            if blockUnsafeControl() then
+                return
+            end
             setDrainGate(false)
             if auto_climb_enabled then
                 power_trim = clamp(power_trim - power_step, -0.5, 0.5)
@@ -722,6 +884,9 @@ local function drawUi()
         x = x + 7
 
         addButton("up", "+PWR", x, height, 6, function()
+            if blockUnsafeControl() then
+                return
+            end
             setDrainGate(false)
             if auto_climb_enabled then
                 power_trim = clamp(power_trim + power_step, -0.5, 0.5)
@@ -743,6 +908,9 @@ local function drawUi()
         x = x + 6
 
         addButton("full", "FULL", x, height, 6, function()
+            if blockUnsafeControl() then
+                return
+            end
             setDrainGate(false)
             auto_climb_enabled = false
             manual_power = 1
@@ -801,7 +969,12 @@ local function waitWithUi(seconds)
             return event, a, b, c
         elseif event == "mouse_click" then
             handleClick(b, c)
-        elseif event == "term_resize" then
+            return event, a, b, c
+        elseif event == "monitor_touch" then
+            handleClick(b, c)
+            return event, a, b, c
+        elseif event == "term_resize" or event == "monitor_resize" then
+            ui_dirty = true
             drawUi()
         elseif event == "redstone" then
             return event, a, b, c
@@ -913,13 +1086,13 @@ function setDrainGate(enabled)
         return
     end
 
-    if enabled then
-        setGateFlow(drain_flux_gate, drain_flux_gate_flow)
-        drain_gate_open = true
-    else
-        setGateFlow(drain_flux_gate, 0)
-        drain_gate_open = false
+    local physical_open = enabled
+    if drain_flux_gate_inverted then
+        physical_open = not physical_open
     end
+
+    setGateFlow(drain_flux_gate, physical_open and drain_flux_gate_flow or 0)
+    drain_gate_open = enabled
 
     ui_dirty = true
 end
@@ -979,6 +1152,9 @@ function setPower(percent)
     end
 
     percent = math.max(0, math.min(1, percent))
+    if incursion_alarm.active then
+        percent = 0
+    end
     last_power_percent = percent
 
     if power_control_mode == "flux_gate_peripheral" then
@@ -1010,6 +1186,148 @@ local function resetPower()
     else
         setPower(manual_power)
     end
+end
+
+getIncursionSecondsRemaining = function()
+    if not incursion_alarm.active then
+        return 0
+    end
+
+    return math.max(0, math.ceil(incursion_alarm.deadline - os.clock()))
+end
+
+local function playIncursionAlarm()
+    if not speaker or not speaker.playSound then
+        return
+    end
+
+    local tick = math.floor(os.clock())
+    if tick == incursion_alarm.last_alarm_tick then
+        return
+    end
+
+    local seconds = getIncursionSecondsRemaining()
+    if seconds == 0 and tick % 2 ~= 0 then
+        return
+    end
+
+    incursion_alarm.last_alarm_tick = tick
+
+    local sound = "minecraft:block.note_block.bell"
+    local pitch = seconds <= 3 and 1.8 or 1.1
+
+    if seconds == 0 then
+        sound = "minecraft:block.note_block.bass"
+        pitch = 0.5
+    end
+
+    pcall(speaker.playSound, sound, incursion_alarm_volume, pitch)
+end
+
+local function disableInjectorOutput()
+    if resolved_injection_mode == "relay" then
+        setInjectorRelayOutput(false)
+    elseif resolved_injection_mode == "redstone" and direct_redstone_output_side then
+        pcall(rs.setOutput, direct_redstone_output_side, false)
+    end
+end
+
+local function pulseIncursionFailsafe()
+    if not incursion_failsafe_enabled or not incursion_failsafe_relay then
+        return false, "STOP relay is not configured"
+    end
+
+    if incursion_alarm.failsafe_fired then
+        return true, "STOP already fired"
+    end
+
+    if not setRelayOutput(incursion_failsafe_relay, incursion_failsafe_relay_side, true) then
+        return false, "STOP relay output failed"
+    end
+
+    sleep(incursion_failsafe_pulse_seconds)
+
+    if not setRelayOutput(incursion_failsafe_relay, incursion_failsafe_relay_side, false) then
+        return false, "STOP relay reset failed"
+    end
+
+    incursion_alarm.failsafe_fired = true
+    incursion_alarm.failsafe_error = nil
+    manual_status = "STOP pulse fired"
+    ui_dirty = true
+    return true, "STOP pulse fired"
+end
+
+local function checkIncursionFailsafe(recipe, particle)
+    if not incursion_failsafe_enabled or incursion_alarm.failsafe_fired then
+        return
+    end
+
+    if not particle or type(particle.speed) ~= "number" then
+        return
+    end
+
+    local threshold = math.max(0, recipe.desired_speed - incursion_failsafe_speed_margin)
+    if particle.speed < threshold then
+        return
+    end
+
+    local ok, detail = pulseIncursionFailsafe()
+    if not ok then
+        incursion_alarm.failsafe_error = detail
+        manual_status = "STOP failure: " .. tostring(detail)
+        ui_dirty = true
+    end
+end
+
+local function startIncursionAlarm(recipe)
+    if not incursion_alarm.active then
+        incursion_alarm.active = true
+        incursion_alarm.recipe_name = recipe.result or "dangerous recipe"
+        incursion_alarm.deadline = os.clock() + incursion_countdown_seconds
+        incursion_alarm.last_alarm_tick = -1
+        incursion_alarm.failsafe_fired = false
+        incursion_alarm.failsafe_error = nil
+
+        auto_climb_enabled = false
+        manual_power = 0
+        power_trim = 0
+        setPower(0)
+        disableInjectorOutput()
+
+        if drain_flux_gate_enabled then
+            setDrainGate(true)
+            incursion_alarm.drain_engaged = drain_gate_open
+        end
+
+        manual_status = "INCURSION LOCK: power cut"
+        ui_dirty = true
+    end
+
+    playIncursionAlarm()
+end
+
+local function clearIncursionAlarm()
+    if not incursion_alarm.active then
+        return
+    end
+
+    local close_drain = incursion_alarm.drain_engaged
+
+    incursion_alarm.active = false
+    incursion_alarm.recipe_name = nil
+    incursion_alarm.deadline = 0
+    incursion_alarm.last_alarm_tick = -1
+    incursion_alarm.drain_engaged = false
+    incursion_alarm.failsafe_fired = false
+    incursion_alarm.failsafe_error = nil
+
+    if close_drain then
+        setDrainGate(false)
+    end
+
+    manual_status = "Incursion cleared: power remains cut"
+    ui_dirty = true
 end
 
 local function getDetectorTransferRate()
@@ -1123,6 +1441,7 @@ local function findRecipe(particle_item, source_item)
                 ingredient_b = second,
                 desired_speed = recipe[3],
                 result = recipe[4],
+                danger = recipe[5] or false,
             }
         end
     end
@@ -1130,7 +1449,29 @@ local function findRecipe(particle_item, source_item)
     return nil
 end
 
-local function triggerCollision()
+findPresentIncursionRecipe = function()
+    local particle = getParticle()
+    local source_item = getSourceItem()
+    local recipe = findRecipe(getParticleItemId(particle), source_item)
+
+    if recipe and recipe.danger then
+        return recipe
+    end
+
+    return nil
+end
+
+function triggerCollision()
+    if incursion_alarm.active then
+        return false, "incursion safety lock"
+    end
+
+    local incursion_recipe = findPresentIncursionRecipe()
+    if incursion_recipe then
+        startIncursionAlarm(incursion_recipe)
+        return false, "incursion safety lock"
+    end
+
     if resolved_injection_mode == "inventory" then
         local moved = source_inventory.pushItems(
             injection_inventory_target,
@@ -1143,18 +1484,15 @@ local function triggerCollision()
     end
 
     if resolved_injection_mode == "relay" then
-        if redstone_relay.setAnalogOutput then
-            redstone_relay.setAnalogOutput(redstone_relay_side, 15)
-        else
-            redstone_relay.setOutput(redstone_relay_side, true)
+        local relay_was_on = manual_relay_output_on
+        if not setInjectorRelayOutput(true) then
+            return false, "relay output failed"
         end
 
         sleep(injection_pulse_seconds)
 
-        if redstone_relay.setAnalogOutput then
-            redstone_relay.setAnalogOutput(redstone_relay_side, 0)
-        else
-            redstone_relay.setOutput(redstone_relay_side, false)
+        if not setInjectorRelayOutput(relay_was_on) then
+            return false, "relay reset failed"
         end
 
         return true, "relay pulse"
@@ -1217,6 +1555,11 @@ end
 writeLine("Injection: " .. resolved_injection_mode)
 if injection_inventory_target then
     writeLine("Target inventory: " .. injection_inventory_target)
+elseif resolved_injection_mode == "relay" then
+    writeLine("Relay: " .. tostring(redstone_relay_name) .. " / " .. tostring(redstone_relay_side))
+end
+if incursion_failsafe_enabled then
+    writeLine("STOP relay: " .. tostring(incursion_failsafe_relay_name_resolved) .. " / " .. tostring(incursion_failsafe_relay_side))
 end
 waitWithUi(1.5)
 
@@ -1236,6 +1579,12 @@ while true do
     local source_item = getSourceItem()
     local recipe = findRecipe(particle_item, source_item)
 
+    if recipe and recipe.danger then
+        startIncursionAlarm(recipe)
+    elseif incursion_alarm.active then
+        clearIncursionAlarm()
+    end
+
     if particle_item then
         writeLine("Accelerating:")
         writeLine(particle_item, 1)
@@ -1254,11 +1603,22 @@ while true do
         writeLine("No matching recipe")
         resetPower()
         waitWithUi(control_interval)
+    elseif recipe.danger then
+        checkIncursionFailsafe(recipe, particle)
+        local seconds = getIncursionSecondsRemaining()
+        writeLine("!!! INCURSION RISK: " .. tostring(recipe.result) .. " !!!")
+        if seconds > 0 then
+            writeLine("Power cut. Remove an item: " .. tostring(seconds) .. "s")
+        else
+            writeLine("Remove either item before re-arming")
+        end
+        waitWithUi(control_interval)
     else
         writeLine("Recipe found")
         if recipe.result then
             writeLine("Crafting: " .. recipe.result)
         end
+
 
         calibrateTransferRate(recipe.desired_speed)
 

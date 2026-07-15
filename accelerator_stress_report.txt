@@ -1,0 +1,25 @@
+Block reader: block_reader_10
+Power controller: flow_gate_6
+Flow ceiling: 5000000 FE/t
+Test speed ceiling: 12000
+
+Safety checklist:
+- Put one harmless particle in the primary accelerator.
+- Empty the secondary chamber and remove every injection item.
+- This script never pulses an injector or redstone relay.
+- Ctrl+T stops the test and cuts test power.
+
+Initial speed: 3881.0
+
+Stage 25%: output 1250750
+  start 4063.0  peak 4921.0  end 4922.0  rise 209.5/s
+
+Stage 50%: output 2500500
+  start 4924.0  peak 4983.0  end 4985.0  rise 14.9/s
+
+Stage 75%: output 3750250
+  start 4989.0  peak 5046.0  end 5046.0  rise 13.9/s
+
+Stage 100%: output 5000000
+  start 5050.0  peak 5080.0  end 5080.0  rise 7.3/s
+Benchmark complete. Power cut; compare the stage peaks and rise rates.
