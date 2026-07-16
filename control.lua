@@ -66,8 +66,8 @@ local incursion_alarm_volume = 3
 -- injector. Leave this disabled until the side is connected and tested.
 -- Set relay_name only when the STOP system uses a separate redstone relay.
 local incursion_failsafe_enabled = false
-local incursion_failsafe_relay_name = nil
-local incursion_failsafe_relay_side = nil
+local incursion_failsafe_relay_name = nil -- nil uses the first redstone relay found
+local incursion_failsafe_relay_side = "front"
 local incursion_failsafe_pulse_seconds = 0.50
 local incursion_failsafe_speed_margin = 100
 
